@@ -1,2 +1,13 @@
 pkg/
 *-handin.tar.gz
+
+# build/test artifacts (produced by `make <lab>`, not source)
+src/mrapps/*.so
+src/main/mrsequential
+src/main/mrcoordinator
+src/main/mrworker
+src/main/*d
+src/main/mr-out-*
+src/mr/mr-tmp-*
+src/mr/mr-*-all.txt
+src/mr/mr-*-correct.txt
