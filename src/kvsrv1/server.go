@@ -19,12 +19,12 @@ func DPrintf(format string, a ...interface{}) (n int, err error) {
 }
 
 type KVPair struct {
-	Value string
+	Value   string
 	Version rpc.Tversion
 }
 
 type KVServer struct {
-	mu sync.Mutex
+	mu    sync.Mutex
 	store map[string]KVPair
 }
 
@@ -59,13 +59,13 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	defer kv.mu.Unlock()
 
 	if pair, ok := kv.store[args.Key]; ok {
-		if pair.Version == args.Version{
+		if pair.Version == args.Version {
 			kv.store[args.Key] = KVPair{Value: args.Value, Version: pair.Version + 1}
 			reply.Err = rpc.OK
 		} else {
 			reply.Err = rpc.ErrVersion
 		}
-	}else {
+	} else {
 		if args.Version == 0 {
 			kv.store[args.Key] = KVPair{Value: args.Value, Version: 1}
 			reply.Err = rpc.OK
@@ -74,8 +74,6 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 		}
 	}
 }
-
-
 
 // You can ignore all arguments; they are for replicated KVservers
 func StartKVServer(tc *tester.TesterClnt, ends []*labrpc.ClientEnd, gid tester.Tgid, srv int, persister *tester.Persister) []any {
