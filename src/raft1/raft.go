@@ -44,6 +44,13 @@ const (
 	electionTimeoutSpread = 300
 )
 
+// LogEntry is one command plus the term in which the leader created it.
+// The term is what makes the consistency check in AppendEntries possible.
+type LogEntry struct {
+	Command interface{}
+	Term    int
+}
+
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -66,6 +73,35 @@ type Raft struct {
 	// lastBroadcast is when this leader last sent AppendEntries, used to
 	// rate-limit heartbeats.
 	lastBroadcast time.Time
+
+	// log is 0-indexed with a dummy entry at index 0 (term 0), so real
+	// entries start at index 1 like the paper, len(log)-1 is the last
+	// index, and PrevLogIndex=0 needs no special case.
+	log []LogEntry
+
+	commitIndex int // highest index known to be committed
+	lastApplied int // highest index already delivered to applyCh
+
+	// Leader-only. nextIndex is an optimistic guess, corrected downward on
+	// a failed consistency check; matchIndex is confirmed fact and only
+	// ever moves up. Commit decisions use matchIndex, never nextIndex.
+	nextIndex  []int
+	matchIndex []int
+
+	applyCh   chan raftapi.ApplyMsg
+	applyCond *sync.Cond // signaled whenever commitIndex advances
+}
+
+// lastLogIndex returns the index of the final log entry.
+// Caller must hold rf.mu.
+func (rf *Raft) lastLogIndex() int {
+	return len(rf.log) - 1
+}
+
+// lastLogTerm returns the term of the final log entry.
+// Caller must hold rf.mu.
+func (rf *Raft) lastLogTerm() int {
+	return rf.log[rf.lastLogIndex()].Term
 }
 
 // resetElectionTimer restarts the election countdown with a fresh random
@@ -146,6 +182,9 @@ type RequestVoteArgs struct {
 	// 3A
 	Term        int
 	CandidateId int
+	// 3B: the candidate's log position, for the election restriction.
+	LastLogIndex int
+	LastLogTerm  int
 }
 
 // example RequestVote RPC reply structure.
@@ -176,7 +215,13 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.votedFor = -1
 	}
 
-	if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+	// §5.4.1 election restriction: only vote for a candidate whose log is at
+	// least as up-to-date as ours. Compare term first, then index. This is
+	// what guarantees a new leader already holds every committed entry.
+	upToDate := args.LastLogTerm > rf.lastLogTerm() ||
+		(args.LastLogTerm == rf.lastLogTerm() && args.LastLogIndex >= rf.lastLogIndex())
+
+	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) && upToDate {
 		rf.votedFor = args.CandidateId
 		rf.resetElectionTimer()
 		reply.Term = rf.currentTerm
@@ -184,7 +229,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 
-	// If we reach here, we have already voted for someone else.
+	// Either we already voted for someone else this term, or the candidate's
+	// log is behind ours.
 
 	reply.Term = rf.currentTerm
 	reply.VoteGranted = false
@@ -226,6 +272,13 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 type AppendEntriesArgs struct {
 	Term     int
 	LeaderId int
+	// 3B: PrevLogIndex/PrevLogTerm are the consistency check. By the Log
+	// Matching Property, agreeing on this one (index, term) pair proves the
+	// entire log prefix below it is identical.
+	PrevLogIndex int
+	PrevLogTerm  int
+	Entries      []LogEntry
+	LeaderCommit int
 }
 
 // Append Entries RPC reply structure.
@@ -252,10 +305,44 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	}
 	rf.state = Follower
 	rf.resetElectionTimer()
-
 	reply.Term = rf.currentTerm
-	reply.Success = true
 
+	// Rule 2: reject unless we have an entry at PrevLogIndex with a matching
+	// term. A rejection isn't an error - it's how the leader discovers how
+	// far back our logs diverge.
+	if args.PrevLogIndex > rf.lastLogIndex() ||
+		rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		reply.Success = false
+		return
+	}
+
+	// Rules 3 and 4: walk the incoming entries and only truncate at a GENUINE
+	// conflict. Never blindly truncate to PrevLogIndex+1 and append - a
+	// delayed or duplicated RPC carrying a shorter Entries slice would then
+	// erase entries we already hold, including committed ones.
+	for i, entry := range args.Entries {
+		idx := args.PrevLogIndex + 1 + i
+		if idx > rf.lastLogIndex() {
+			// Past the end of our log: take everything remaining.
+			rf.log = append(rf.log, args.Entries[i:]...)
+			break
+		}
+		if rf.log[idx].Term != entry.Term {
+			// Real conflict: drop this entry and all that follow it.
+			rf.log = append(rf.log[:idx], args.Entries[i:]...)
+			break
+		}
+		// Same index, same term: we already have this entry. Leave it.
+	}
+
+	// Rule 5: adopt the leader's commit point, but never past the last entry
+	// this RPC actually told us about.
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries))
+		rf.applyCond.Signal()
+	}
+
+	reply.Success = true
 }
 
 func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
@@ -284,7 +371,12 @@ func (rf *Raft) startElection() {
 	// Snapshot the term we're campaigning in. Replies that arrive after
 	// this term has moved on must be ignored, so we compare against this.
 	term := rf.currentTerm
-	voteArgs := &RequestVoteArgs{Term: term, CandidateId: rf.me}
+	voteArgs := &RequestVoteArgs{
+		Term:         term,
+		CandidateId:  rf.me,
+		LastLogIndex: rf.lastLogIndex(),
+		LastLogTerm:  rf.lastLogTerm(),
+	}
 	votes := 1 // we always vote for ourselves
 
 	for peer := range rf.peers {
@@ -332,23 +424,47 @@ func (rf *Raft) startElection() {
 // vote reply for this term is dropped by the "still a Candidate" check above.
 func (rf *Raft) becomeLeader() {
 	rf.state = Leader
-	// 3B: initialize nextIndex/matchIndex here.
+
+	// A fresh leader has no idea what followers hold, so assume they're
+	// caught up and let the consistency check walk nextIndex back.
+	rf.nextIndex = make([]int, len(rf.peers))
+	rf.matchIndex = make([]int, len(rf.peers))
+	for peer := range rf.peers {
+		rf.nextIndex[peer] = rf.lastLogIndex() + 1
+		rf.matchIndex[peer] = 0
+	}
+
 	rf.broadcastAppendEntries()
 }
 
-// broadcastAppendEntries sends a heartbeat to every peer.
+// broadcastAppendEntries brings every follower's log closer to ours, sending
+// whatever entries that follower is missing (none, for a pure heartbeat).
 // Caller must hold rf.mu.
 func (rf *Raft) broadcastAppendEntries() {
 	rf.lastBroadcast = time.Now()
-
-	term := rf.currentTerm
-	args := &AppendEntriesArgs{Term: term, LeaderId: rf.me}
 
 	for peer := range rf.peers {
 		if peer == rf.me {
 			continue
 		}
-		go func(peer int) {
+
+		prevLogIndex := rf.nextIndex[peer] - 1
+		args := &AppendEntriesArgs{
+			Term:         rf.currentTerm,
+			LeaderId:     rf.me,
+			PrevLogIndex: prevLogIndex,
+			PrevLogTerm:  rf.log[prevLogIndex].Term,
+			LeaderCommit: rf.commitIndex,
+		}
+		// Send only what this follower lacks - re-sending the whole log every
+		// heartbeat would blow TestRPCBytes3B. Copy it, since rf.log can be
+		// reallocated by an append while this RPC is in flight.
+		if n := rf.lastLogIndex() + 1 - rf.nextIndex[peer]; n > 0 {
+			args.Entries = make([]LogEntry, n)
+			copy(args.Entries, rf.log[rf.nextIndex[peer]:])
+		}
+
+		go func(peer int, args *AppendEntriesArgs) {
 			var reply AppendEntriesReply
 			if !rf.sendAppendEntries(peer, args, &reply) {
 				return
@@ -357,11 +473,85 @@ func (rf *Raft) broadcastAppendEntries() {
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
 
-			// A follower in a later term means we're no longer leader.
 			if reply.Term > rf.currentTerm {
 				rf.stepDown(reply.Term)
+				return
 			}
-		}(peer)
+
+			// The lock was released across the RPC, so this reply is only
+			// meaningful if we're still the leader of the term we sent in.
+			if rf.state != Leader || rf.currentTerm != args.Term {
+				return
+			}
+
+			if reply.Success {
+				// Derive match from what we actually SENT, not from the
+				// current log length - the log may have grown since.
+				if match := args.PrevLogIndex + len(args.Entries); match > rf.matchIndex[peer] {
+					rf.matchIndex[peer] = match
+					rf.nextIndex[peer] = match + 1
+				}
+				rf.advanceCommitIndex()
+			} else if rf.nextIndex[peer] > 1 {
+				// Consistency check failed: back off one and retry on the
+				// next heartbeat. 3C replaces this with the fast backup.
+				rf.nextIndex[peer]--
+			}
+		}(peer, args)
+	}
+}
+
+// advanceCommitIndex moves commitIndex to the highest entry replicated on a
+// majority. Caller must hold rf.mu.
+func (rf *Raft) advanceCommitIndex() {
+	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
+		// Figure 8: a leader must never commit an entry from an earlier term
+		// just because it sits on a majority - such an entry can still be
+		// overwritten. Earlier-term entries commit implicitly once one of our
+		// own term's entries does. Log terms never decrease, so once we see
+		// an older term, every lower index is older too.
+		if rf.log[n].Term != rf.currentTerm {
+			break
+		}
+
+		count := 1 // ourselves
+		for peer := range rf.peers {
+			if peer != rf.me && rf.matchIndex[peer] >= n {
+				count++
+			}
+		}
+		if count > len(rf.peers)/2 {
+			rf.commitIndex = n
+			rf.applyCond.Signal()
+			return
+		}
+	}
+}
+
+// applier delivers committed entries to the service in index order, exactly
+// once. It is the only writer of lastApplied.
+func (rf *Raft) applier() {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	for !rf.killed() {
+		if rf.lastApplied >= rf.commitIndex {
+			rf.applyCond.Wait()
+			continue
+		}
+
+		rf.lastApplied++
+		msg := raftapi.ApplyMsg{
+			CommandValid: true,
+			Command:      rf.log[rf.lastApplied].Command,
+			CommandIndex: rf.lastApplied,
+		}
+
+		// applyCh is unbuffered and its consumer makes an RPC per message, so
+		// it can block for a long time. Never hold the lock across the send.
+		rf.mu.Unlock()
+		rf.applyCh <- msg
+		rf.mu.Lock()
 	}
 }
 
@@ -377,13 +567,20 @@ func (rf *Raft) broadcastAppendEntries() {
 // term. the third return value is true if this server believes it is
 // the leader.
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
-	// Your code here (3B).
+	if rf.state != Leader {
+		return -1, -1, false
+	}
 
-	return index, term, isLeader
+	// Append locally and return the index immediately; replication happens on
+	// the next heartbeat, and commitment may never happen at all if we lose
+	// leadership. Assigning the index under the lock is what makes concurrent
+	// Start() calls get distinct, gapless indices.
+	rf.log = append(rf.log, LogEntry{Command: command, Term: rf.currentTerm})
+
+	return rf.lastLogIndex(), rf.currentTerm, true
 }
 
 func (rf *Raft) ticker() {
@@ -431,11 +628,22 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.votedFor = -1
 	rf.resetElectionTimer()
 
+	// Dummy entry at index 0 so real entries start at 1 and PrevLogIndex=0
+	// is always valid.
+	rf.log = []LogEntry{{Term: 0}}
+	rf.commitIndex = 0
+	rf.lastApplied = 0
+	rf.applyCh = applyCh
+	rf.applyCond = sync.NewCond(&rf.mu)
+
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+
+	// deliver committed entries to the service
+	go rf.applier()
 
 	return rf
 }
