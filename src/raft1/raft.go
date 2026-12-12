@@ -323,6 +323,17 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+
+	// 3C fast backup. On rejection these let the leader skip a whole run of
+	// conflicting entries in one round trip instead of walking nextIndex back
+	// one index per heartbeat.
+	//
+	// XTerm is the term of our conflicting entry at PrevLogIndex, or -1 if we
+	// simply have no entry there. XIndex is the first index of XTerm's run.
+	// XLen is our log length, used when we're just too short.
+	XTerm  int
+	XIndex int
+	XLen   int
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
@@ -358,10 +369,28 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	// Rule 2: reject unless we have an entry at PrevLogIndex with a matching
 	// term. A rejection isn't an error - it's how the leader discovers how
-	// far back our logs diverge.
-	if args.PrevLogIndex > rf.lastLogIndex() ||
-		rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	// far back our logs diverge. The XTerm/XIndex/XLen hints tell it how far
+	// to jump, so it needn't probe one index at a time.
+	if args.PrevLogIndex > rf.lastLogIndex() {
+		// We're simply too short: there's nothing at PrevLogIndex at all.
 		reply.Success = false
+		reply.XTerm = -1
+		reply.XLen = len(rf.log)
+		return
+	}
+	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		// We have an entry there, but from the wrong term. Report that term and
+		// the first index of its run, so the leader can skip the whole run.
+		conflictTerm := rf.log[args.PrevLogIndex].Term
+		first := args.PrevLogIndex
+		for first > 1 && rf.log[first-1].Term == conflictTerm {
+			first--
+		}
+
+		reply.Success = false
+		reply.XTerm = conflictTerm
+		reply.XIndex = first
+		reply.XLen = len(rf.log)
 		return
 	}
 
@@ -545,12 +574,57 @@ func (rf *Raft) broadcastAppendEntries() {
 					rf.nextIndex[peer] = match + 1
 				}
 				rf.advanceCommitIndex()
-			} else if rf.nextIndex[peer] > 1 {
-				// Consistency check failed: back off one and retry on the
-				// next heartbeat. 3C replaces this with the fast backup.
-				rf.nextIndex[peer]--
+			} else {
+				// Consistency check failed: jump nextIndex back past the whole
+				// conflicting run and retry on the next heartbeat.
+				rf.backUpNextIndex(peer, &reply)
 			}
 		}(peer, args)
+	}
+}
+
+// backUpNextIndex handles a rejected AppendEntries by moving nextIndex[peer]
+// back as far as the follower's hints allow, rather than one index at a time.
+// Walking back singly costs one heartbeat (100ms) per entry, which is far too
+// slow once a follower is hundreds of entries behind. Caller must hold rf.mu.
+func (rf *Raft) backUpNextIndex(peer int, reply *AppendEntriesReply) {
+	next := 1
+
+	switch {
+	case reply.XTerm == -1:
+		// The follower's log simply ends before PrevLogIndex. Resume at its end.
+		next = reply.XLen
+
+	default:
+		// The follower has a conflicting entry from term XTerm. If we know that
+		// term, our logs may agree up to our last entry of it. If we've never
+		// seen it, every follower entry in that run is bogus, so skip the whole
+		// run in one step.
+		last := -1
+		for i := rf.lastLogIndex(); i >= 1; i-- {
+			if rf.log[i].Term == reply.XTerm {
+				last = i
+				break
+			}
+			if rf.log[i].Term < reply.XTerm {
+				break // terms only decrease going back; XTerm isn't here
+			}
+		}
+		if last >= 0 {
+			next = last + 1
+		} else {
+			next = reply.XIndex
+		}
+	}
+
+	// Index 0 is the dummy entry and must stay a valid PrevLogIndex, so
+	// nextIndex never drops below 1. Never move it forward either - a stale
+	// rejection must not undo progress a later success already made.
+	if next < 1 {
+		next = 1
+	}
+	if next < rf.nextIndex[peer] {
+		rf.nextIndex[peer] = next
 	}
 }
 
