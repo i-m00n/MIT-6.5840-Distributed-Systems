@@ -9,11 +9,13 @@ package raft
 
 import (
 	//	"bytes"
+	"bytes"
 	"math/rand"
 	"sync"
 	"time"
 
 	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	tester "6.5840/tester1"
@@ -137,11 +139,20 @@ func (rf *Raft) persist() {
 	// e.Encode(rf.yyy)
 	// raftstate := w.Bytes()
 	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.log)
+
+	raftstate := w.Bytes()
+	rf.persister.Save(raftstate, nil)
 }
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 { // bootstrap without any state?
+	if len(data) < 1 { // bootstrap without any state?
 		return
 	}
 	// Your code here (3C).
@@ -157,6 +168,20 @@ func (rf *Raft) readPersist(data []byte) {
 	//   rf.xxx = xxx
 	//   rf.yyy = yyy
 	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var currentTerm int
+	var votedFor int
+	var log []LogEntry
+
+	if d.Decode(&currentTerm) == nil &&
+		d.Decode(&votedFor) == nil &&
+		d.Decode(&log) == nil {
+		rf.currentTerm = currentTerm
+		rf.votedFor = votedFor
+		rf.log = log
+	}
 }
 
 // how many bytes in Raft's persisted log?
@@ -201,6 +226,17 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	// 3C: persist before replying, on whichever path we return from. Registered
+	// after the Unlock defer, so it runs first - i.e. while we still hold the
+	// lock. Replying "voted for you" and then crashing without having saved it
+	// would let us vote twice in one term.
+	dirty := false
+	defer func() {
+		if dirty {
+			rf.persist()
+		}
+	}()
+
 	// §5.1: Reject stale terms.
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
@@ -213,6 +249,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.currentTerm = args.Term
 		rf.state = Follower
 		rf.votedFor = -1
+		dirty = true
 	}
 
 	// §5.4.1 election restriction: only vote for a candidate whose log is at
@@ -223,6 +260,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) && upToDate {
 		rf.votedFor = args.CandidateId
+		dirty = true
 		rf.resetElectionTimer()
 		reply.Term = rf.currentTerm
 		reply.VoteGranted = true
@@ -291,6 +329,16 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	// 3C: persist before replying, on whichever path we return from. Telling the
+	// leader Success and then crashing without having saved the entries would
+	// let it count us toward a majority for entries we no longer hold.
+	dirty := false
+	defer func() {
+		if dirty {
+			rf.persist()
+		}
+	}()
+
 	// Rule 1: Reject if term < currentTerm
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
@@ -302,6 +350,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
+		dirty = true
 	}
 	rf.state = Follower
 	rf.resetElectionTimer()
@@ -325,11 +374,13 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		if idx > rf.lastLogIndex() {
 			// Past the end of our log: take everything remaining.
 			rf.log = append(rf.log, args.Entries[i:]...)
+			dirty = true
 			break
 		}
 		if rf.log[idx].Term != entry.Term {
 			// Real conflict: drop this entry and all that follow it.
 			rf.log = append(rf.log[:idx], args.Entries[i:]...)
+			dirty = true
 			break
 		}
 		// Same index, same term: we already have this entry. Leave it.
@@ -357,6 +408,7 @@ func (rf *Raft) stepDown(term int) {
 	rf.state = Follower
 	rf.votedFor = -1
 	rf.resetElectionTimer()
+	rf.persist() // 3C: covers every caller - both RPC reply goroutines
 }
 
 // startElection becomes a candidate for the next term and asks every peer
@@ -367,6 +419,7 @@ func (rf *Raft) startElection() {
 	rf.currentTerm++
 	rf.votedFor = rf.me
 	rf.resetElectionTimer()
+	rf.persist() // 3C: new term and self-vote must survive a crash
 
 	// Snapshot the term we're campaigning in. Replies that arrive after
 	// this term has moved on must be ignored, so we compare against this.
@@ -579,6 +632,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	// leadership. Assigning the index under the lock is what makes concurrent
 	// Start() calls get distinct, gapless indices.
 	rf.log = append(rf.log, LogEntry{Command: command, Term: rf.currentTerm})
+	rf.persist() // 3C: don't hand out an index for an entry we could forget
 
 	return rf.lastLogIndex(), rf.currentTerm, true
 }
