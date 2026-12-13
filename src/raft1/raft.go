@@ -8,13 +8,11 @@ package raft
 // raft interface.
 
 import (
-	//	"bytes"
 	"bytes"
 	"math/rand"
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
 	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
@@ -76,17 +74,32 @@ type Raft struct {
 	// rate-limit heartbeats.
 	lastBroadcast time.Time
 
-	// log is 0-indexed with a dummy entry at index 0 (term 0), so real
-	// entries start at index 1 like the paper, len(log)-1 is the last
-	// index, and PrevLogIndex=0 needs no special case.
+	// log holds entries from lastIncludedIndex onward. rf.log[0] is a sentinel
+	// standing at absolute index lastIncludedIndex with term lastIncludedTerm -
+	// everything at or below it lives in the snapshot instead. Keeping that
+	// sentinel means PrevLogIndex always has a verifiable entry below it, so
+	// the consistency check needs no special case. Before 3D, lastIncludedIndex
+	// was simply always 0.
 	log []LogEntry
+
+	// 3D: where the log now starts, and the snapshot covering everything
+	// through it. snapshot is held in memory because persister.Save() writes
+	// state and snapshot together - passing nil would erase the snapshot on
+	// the next ordinary persist.
+	lastIncludedIndex int
+	lastIncludedTerm  int
+	snapshot          []byte
+
+	// pendingSnapshot is a snapshot installed by the leader that the applier
+	// still has to hand up to the service.
+	pendingSnapshot *raftapi.ApplyMsg
 
 	commitIndex int // highest index known to be committed
 	lastApplied int // highest index already delivered to applyCh
 
-	// Leader-only. nextIndex is an optimistic guess, corrected downward on
-	// a failed consistency check; matchIndex is confirmed fact and only
-	// ever moves up. Commit decisions use matchIndex, never nextIndex.
+	// Leader-only. nextIndex is an optimistic guess, corrected on a failed
+	// consistency check; matchIndex is confirmed fact and only ever moves up.
+	// Commit decisions use matchIndex, never nextIndex.
 	nextIndex  []int
 	matchIndex []int
 
@@ -94,16 +107,32 @@ type Raft struct {
 	applyCond *sync.Cond // signaled whenever commitIndex advances
 }
 
-// lastLogIndex returns the index of the final log entry.
+// idxToSlice converts an absolute log index into a position within rf.log.
+// Caller must hold rf.mu.
+func (rf *Raft) idxToSlice(index int) int {
+	return index - rf.lastIncludedIndex
+}
+
+// termAt returns the term of the entry at an absolute index. The index must be
+// at or above lastIncludedIndex - anything lower is only in the snapshot.
+// Caller must hold rf.mu.
+func (rf *Raft) termAt(index int) int {
+	if index == rf.lastIncludedIndex {
+		return rf.lastIncludedTerm
+	}
+	return rf.log[rf.idxToSlice(index)].Term
+}
+
+// lastLogIndex returns the absolute index of the final log entry.
 // Caller must hold rf.mu.
 func (rf *Raft) lastLogIndex() int {
-	return len(rf.log) - 1
+	return rf.lastIncludedIndex + len(rf.log) - 1
 }
 
 // lastLogTerm returns the term of the final log entry.
 // Caller must hold rf.mu.
 func (rf *Raft) lastLogTerm() int {
-	return rf.log[rf.lastLogIndex()].Term
+	return rf.log[len(rf.log)-1].Term
 }
 
 // resetElectionTimer restarts the election countdown with a fresh random
@@ -123,31 +152,28 @@ func (rf *Raft) GetState() (int, bool) {
 	return rf.currentTerm, rf.state == Leader
 }
 
-// save Raft's persistent state to stable storage,
-// where it can later be retrieved after a crash and restart.
-// see paper's Figure 2 for a description of what should be persistent.
-// before you've implemented snapshots, you should pass nil as the
-// second argument to persister.Save().
-// after you've implemented snapshots, pass the current snapshot
-// (or nil if there's not yet a snapshot).
-func (rf *Raft) persist() {
-	// Your code here (3C).
-	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+// encodeState serializes the Figure 2 persistent state plus the 3D snapshot
+// boundary. Caller must hold rf.mu.
+func (rf *Raft) encodeState() []byte {
 	w := new(bytes.Buffer)
 	e := labgob.NewEncoder(w)
 
 	e.Encode(rf.currentTerm)
 	e.Encode(rf.votedFor)
 	e.Encode(rf.log)
+	e.Encode(rf.lastIncludedIndex)
+	e.Encode(rf.lastIncludedTerm)
 
-	raftstate := w.Bytes()
-	rf.persister.Save(raftstate, nil)
+	return w.Bytes()
+}
+
+// save Raft's persistent state to stable storage,
+// where it can later be retrieved after a crash and restart.
+// see paper's Figure 2 for a description of what should be persistent.
+func (rf *Raft) persist() {
+	// Save writes state and snapshot as a pair, so the in-memory snapshot must
+	// be handed over every time. Passing nil here would silently discard it.
+	rf.persister.Save(rf.encodeState(), rf.snapshot)
 }
 
 // restore previously persisted state.
@@ -155,32 +181,25 @@ func (rf *Raft) readPersist(data []byte) {
 	if len(data) < 1 { // bootstrap without any state?
 		return
 	}
-	// Your code here (3C).
-	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
 	r := bytes.NewBuffer(data)
 	d := labgob.NewDecoder(r)
 
 	var currentTerm int
 	var votedFor int
 	var log []LogEntry
+	var lastIncludedIndex int
+	var lastIncludedTerm int
 
 	if d.Decode(&currentTerm) == nil &&
 		d.Decode(&votedFor) == nil &&
-		d.Decode(&log) == nil {
+		d.Decode(&log) == nil &&
+		d.Decode(&lastIncludedIndex) == nil &&
+		d.Decode(&lastIncludedTerm) == nil {
 		rf.currentTerm = currentTerm
 		rf.votedFor = votedFor
 		rf.log = log
+		rf.lastIncludedIndex = lastIncludedIndex
+		rf.lastIncludedTerm = lastIncludedTerm
 	}
 }
 
@@ -196,8 +215,37 @@ func (rf *Raft) PersistBytes() int {
 // service no longer needs the log through (and including)
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
-	// Your code here (3D).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
+	if index <= rf.lastIncludedIndex || index > rf.lastLogIndex() || index > rf.commitIndex {
+		return
+	}
+
+	snapSliceIdx := rf.idxToSlice(index)
+	snapTerm := rf.log[snapSliceIdx].Term
+
+	// Keep entries strictly after `index`, placing a dummy entry at slice index 0
+	// representing `index` with term `snapTerm`.
+	//
+	// This must copy into a fresh slice rather than reslice: resliced memory
+	// keeps the original backing array alive, so the discarded entries would
+	// never be collected.
+	trimmed := make([]LogEntry, 1+(rf.lastLogIndex()-index))
+	trimmed[0] = LogEntry{Term: snapTerm, Command: nil}
+	copy(trimmed[1:], rf.log[snapSliceIdx+1:])
+
+	rf.log = trimmed
+	rf.lastIncludedIndex = index
+	rf.lastIncludedTerm = snapTerm
+	rf.snapshot = snapshot
+
+	if rf.lastApplied < index {
+		rf.lastApplied = index
+	}
+
+	raftstate := rf.encodeState()
+	rf.persister.Save(raftstate, snapshot)
 }
 
 // example RequestVote RPC arguments structure.
@@ -330,7 +378,7 @@ type AppendEntriesReply struct {
 	//
 	// XTerm is the term of our conflicting entry at PrevLogIndex, or -1 if we
 	// simply have no entry there. XIndex is the first index of XTerm's run.
-	// XLen is our log length, used when we're just too short.
+	// XLen is one past the last index we hold, used when we're just too short.
 	XTerm  int
 	XIndex int
 	XLen   int
@@ -371,26 +419,35 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	// term. A rejection isn't an error - it's how the leader discovers how
 	// far back our logs diverge. The XTerm/XIndex/XLen hints tell it how far
 	// to jump, so it needn't probe one index at a time.
+
+	// 3D: the leader is probing below our snapshot boundary, where we have
+	// nothing left to check against. Point it at where our log now starts.
+	if args.PrevLogIndex < rf.lastIncludedIndex {
+		reply.Success = false
+		reply.XTerm = -1
+		reply.XLen = rf.lastIncludedIndex + 1
+		return
+	}
 	if args.PrevLogIndex > rf.lastLogIndex() {
 		// We're simply too short: there's nothing at PrevLogIndex at all.
 		reply.Success = false
 		reply.XTerm = -1
-		reply.XLen = len(rf.log)
+		reply.XLen = rf.lastLogIndex() + 1
 		return
 	}
-	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	if rf.termAt(args.PrevLogIndex) != args.PrevLogTerm {
 		// We have an entry there, but from the wrong term. Report that term and
 		// the first index of its run, so the leader can skip the whole run.
-		conflictTerm := rf.log[args.PrevLogIndex].Term
+		conflictTerm := rf.termAt(args.PrevLogIndex)
 		first := args.PrevLogIndex
-		for first > 1 && rf.log[first-1].Term == conflictTerm {
+		for first > rf.lastIncludedIndex+1 && rf.termAt(first-1) == conflictTerm {
 			first--
 		}
 
 		reply.Success = false
 		reply.XTerm = conflictTerm
 		reply.XIndex = first
-		reply.XLen = len(rf.log)
+		reply.XLen = rf.lastLogIndex() + 1
 		return
 	}
 
@@ -400,15 +457,19 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	// erase entries we already hold, including committed ones.
 	for i, entry := range args.Entries {
 		idx := args.PrevLogIndex + 1 + i
+		if idx <= rf.lastIncludedIndex {
+			// Already folded into our snapshot; nothing to check or store.
+			continue
+		}
 		if idx > rf.lastLogIndex() {
 			// Past the end of our log: take everything remaining.
 			rf.log = append(rf.log, args.Entries[i:]...)
 			dirty = true
 			break
 		}
-		if rf.log[idx].Term != entry.Term {
+		if rf.termAt(idx) != entry.Term {
 			// Real conflict: drop this entry and all that follow it.
-			rf.log = append(rf.log[:idx], args.Entries[i:]...)
+			rf.log = append(rf.log[:rf.idxToSlice(idx)], args.Entries[i:]...)
 			dirty = true
 			break
 		}
@@ -428,6 +489,121 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
 	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
 	return ok
+}
+
+// 3D: InstallSnapshot replaces AppendEntries when a follower needs entries the
+// leader has already discarded. The whole snapshot goes in one RPC - the
+// paper's offset/chunking scheme is explicitly out of scope for this lab.
+type InstallSnapshotArgs struct {
+	Term              int
+	LeaderId          int
+	LastIncludedIndex int
+	LastIncludedTerm  int
+	Data              []byte
+}
+
+type InstallSnapshotReply struct {
+	Term int
+}
+
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		return
+	}
+
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+	}
+	rf.state = Follower
+	rf.resetElectionTimer()
+	reply.Term = rf.currentTerm
+
+	// A stale or duplicate snapshot must never drag our state backward.
+	if args.LastIncludedIndex <= rf.lastIncludedIndex ||
+		args.LastIncludedIndex <= rf.commitIndex {
+		rf.persist()
+		return
+	}
+
+	// If we can still prove our log agrees at the snapshot boundary, keep the
+	// tail beyond it; otherwise nothing we hold is trustworthy, so start over.
+	// Both branches copy into a fresh slice so the old array can be collected.
+	if args.LastIncludedIndex < rf.lastLogIndex() &&
+		rf.termAt(args.LastIncludedIndex) == args.LastIncludedTerm {
+		tail := rf.log[rf.idxToSlice(args.LastIncludedIndex):]
+		kept := make([]LogEntry, len(tail))
+		copy(kept, tail)
+		rf.log = kept
+	} else {
+		rf.log = []LogEntry{{Term: args.LastIncludedTerm}}
+	}
+	// Slot 0 is the sentinel standing at the new boundary.
+	rf.log[0] = LogEntry{Term: args.LastIncludedTerm, Command: nil}
+
+	rf.lastIncludedIndex = args.LastIncludedIndex
+	rf.lastIncludedTerm = args.LastIncludedTerm
+	rf.snapshot = args.Data
+
+	// Everything through the boundary is committed and, as far as the service
+	// is concerned, already applied once it ingests the snapshot.
+	rf.commitIndex = args.LastIncludedIndex
+	rf.lastApplied = args.LastIncludedIndex
+
+	rf.persist()
+
+	// Hand it to the applier rather than sending here: one goroutine owns
+	// applyCh, which is what keeps delivery ordered.
+	rf.pendingSnapshot = &raftapi.ApplyMsg{
+		SnapshotValid: true,
+		Snapshot:      args.Data,
+		SnapshotTerm:  args.LastIncludedTerm,
+		SnapshotIndex: args.LastIncludedIndex,
+	}
+	rf.applyCond.Signal()
+}
+
+// sendSnapshotTo ships our snapshot to a follower that has fallen behind the
+// start of our log. Caller must hold rf.mu.
+func (rf *Raft) sendSnapshotTo(peer int) {
+	args := &InstallSnapshotArgs{
+		Term:              rf.currentTerm,
+		LeaderId:          rf.me,
+		LastIncludedIndex: rf.lastIncludedIndex,
+		LastIncludedTerm:  rf.lastIncludedTerm,
+		Data:              rf.snapshot,
+	}
+
+	go func() {
+		var reply InstallSnapshotReply
+		if !rf.peers[peer].Call("Raft.InstallSnapshot", args, &reply) {
+			return
+		}
+
+		rf.mu.Lock()
+		defer rf.mu.Unlock()
+
+		if reply.Term > rf.currentTerm {
+			rf.stepDown(reply.Term)
+			return
+		}
+
+		// The lock was released across the RPC, so this reply is only
+		// meaningful if we're still the leader of the term we sent in.
+		if rf.state != Leader || rf.currentTerm != args.Term {
+			return
+		}
+
+		// The follower now holds everything through the snapshot boundary.
+		if match := args.LastIncludedIndex; match > rf.matchIndex[peer] {
+			rf.matchIndex[peer] = match
+			rf.nextIndex[peer] = match + 1
+		}
+	}()
 }
 
 // stepDown reverts to follower at a newly discovered higher term.
@@ -530,12 +706,20 @@ func (rf *Raft) broadcastAppendEntries() {
 			continue
 		}
 
+		// 3D: we've already discarded what this follower needs next, so there
+		// is no PrevLogTerm we could send. Ship the snapshot instead; backing
+		// up further is impossible, not merely slow.
+		if rf.nextIndex[peer] <= rf.lastIncludedIndex {
+			rf.sendSnapshotTo(peer)
+			continue
+		}
+
 		prevLogIndex := rf.nextIndex[peer] - 1
 		args := &AppendEntriesArgs{
 			Term:         rf.currentTerm,
 			LeaderId:     rf.me,
 			PrevLogIndex: prevLogIndex,
-			PrevLogTerm:  rf.log[prevLogIndex].Term,
+			PrevLogTerm:  rf.termAt(prevLogIndex),
 			LeaderCommit: rf.commitIndex,
 		}
 		// Send only what this follower lacks - re-sending the whole log every
@@ -543,7 +727,7 @@ func (rf *Raft) broadcastAppendEntries() {
 		// reallocated by an append while this RPC is in flight.
 		if n := rf.lastLogIndex() + 1 - rf.nextIndex[peer]; n > 0 {
 			args.Entries = make([]LogEntry, n)
-			copy(args.Entries, rf.log[rf.nextIndex[peer]:])
+			copy(args.Entries, rf.log[rf.idxToSlice(rf.nextIndex[peer]):])
 		}
 
 		go func(peer int, args *AppendEntriesArgs) {
@@ -574,9 +758,11 @@ func (rf *Raft) broadcastAppendEntries() {
 					rf.nextIndex[peer] = match + 1
 				}
 				rf.advanceCommitIndex()
-			} else {
-				// Consistency check failed: jump nextIndex back past the whole
-				// conflicting run and retry on the next heartbeat.
+			} else if args.PrevLogIndex == rf.nextIndex[peer]-1 {
+				// Consistency check failed: jump nextIndex past the whole
+				// conflicting run and retry on the next heartbeat. The guard
+				// drops stale rejections - ones answering a probe we've since
+				// moved past - which would otherwise undo real progress.
 				rf.backUpNextIndex(peer, &reply)
 			}
 		}(peer, args)
@@ -584,15 +770,17 @@ func (rf *Raft) broadcastAppendEntries() {
 }
 
 // backUpNextIndex handles a rejected AppendEntries by moving nextIndex[peer]
-// back as far as the follower's hints allow, rather than one index at a time.
-// Walking back singly costs one heartbeat (100ms) per entry, which is far too
-// slow once a follower is hundreds of entries behind. Caller must hold rf.mu.
+// to where the follower's hints say our logs could still agree, rather than
+// one index at a time. Walking back singly costs one heartbeat (100ms) per
+// entry, which is far too slow once a follower is hundreds of entries behind.
+// Caller must hold rf.mu.
 func (rf *Raft) backUpNextIndex(peer int, reply *AppendEntriesReply) {
 	next := 1
 
 	switch {
 	case reply.XTerm == -1:
-		// The follower's log simply ends before PrevLogIndex. Resume at its end.
+		// The follower's log ends before PrevLogIndex, or starts after it.
+		// Either way XLen says where to resume.
 		next = reply.XLen
 
 	default:
@@ -601,12 +789,13 @@ func (rf *Raft) backUpNextIndex(peer int, reply *AppendEntriesReply) {
 		// seen it, every follower entry in that run is bogus, so skip the whole
 		// run in one step.
 		last := -1
-		for i := rf.lastLogIndex(); i >= 1; i-- {
-			if rf.log[i].Term == reply.XTerm {
+		for i := rf.lastLogIndex(); i > rf.lastIncludedIndex; i-- {
+			t := rf.termAt(i)
+			if t == reply.XTerm {
 				last = i
 				break
 			}
-			if rf.log[i].Term < reply.XTerm {
+			if t < reply.XTerm {
 				break // terms only decrease going back; XTerm isn't here
 			}
 		}
@@ -617,15 +806,12 @@ func (rf *Raft) backUpNextIndex(peer int, reply *AppendEntriesReply) {
 		}
 	}
 
-	// Index 0 is the dummy entry and must stay a valid PrevLogIndex, so
-	// nextIndex never drops below 1. Never move it forward either - a stale
-	// rejection must not undo progress a later success already made.
 	if next < 1 {
 		next = 1
 	}
-	if next < rf.nextIndex[peer] {
-		rf.nextIndex[peer] = next
-	}
+	// If this lands at or below our snapshot boundary, the next broadcast
+	// sends an InstallSnapshot instead of trying to append.
+	rf.nextIndex[peer] = next
 }
 
 // advanceCommitIndex moves commitIndex to the highest entry replicated on a
@@ -637,7 +823,7 @@ func (rf *Raft) advanceCommitIndex() {
 		// overwritten. Earlier-term entries commit implicitly once one of our
 		// own term's entries does. Log terms never decrease, so once we see
 		// an older term, every lower index is older too.
-		if rf.log[n].Term != rf.currentTerm {
+		if rf.termAt(n) != rf.currentTerm {
 			break
 		}
 
@@ -656,12 +842,29 @@ func (rf *Raft) advanceCommitIndex() {
 }
 
 // applier delivers committed entries to the service in index order, exactly
-// once. It is the only writer of lastApplied.
+// once. It is the only sender on applyCh, which is what keeps that order.
 func (rf *Raft) applier() {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
 	for !rf.killed() {
+		// 3D: an installed snapshot jumps the service straight to the new
+		// boundary, so it must go up before any further commands.
+		if rf.pendingSnapshot != nil {
+			msg := *rf.pendingSnapshot
+			rf.pendingSnapshot = nil
+
+			rf.mu.Unlock()
+			rf.applyCh <- msg
+			rf.mu.Lock()
+			continue
+		}
+
+		// Nothing below the boundary survives to be applied.
+		if rf.lastApplied < rf.lastIncludedIndex {
+			rf.lastApplied = rf.lastIncludedIndex
+		}
+
 		if rf.lastApplied >= rf.commitIndex {
 			rf.applyCond.Wait()
 			continue
@@ -670,7 +873,7 @@ func (rf *Raft) applier() {
 		rf.lastApplied++
 		msg := raftapi.ApplyMsg{
 			CommandValid: true,
-			Command:      rf.log[rf.lastApplied].Command,
+			Command:      rf.log[rf.idxToSlice(rf.lastApplied)].Command,
 			CommandIndex: rf.lastApplied,
 		}
 
@@ -738,7 +941,7 @@ func (rf *Raft) killed() bool {
 // of all the Raft servers (including this one) are in peers[]. this
 // server's port is peers[me]. all the servers' peers[] arrays
 // have the same order. persister is a place for this server to
-// save its persistent state, and also initially holds the most
+// save its persisted state, and also initially holds the most
 // recent saved state, if any. applyCh is a channel on which the
 // tester or service expects Raft to send ApplyMsg messages.
 // Make() must return quickly, so it should start goroutines
@@ -756,9 +959,12 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.votedFor = -1
 	rf.resetElectionTimer()
 
-	// Dummy entry at index 0 so real entries start at 1 and PrevLogIndex=0
-	// is always valid.
+	// Sentinel at slice 0 so real entries start at 1 and PrevLogIndex=0 is
+	// always valid. 3D moves what this sentinel stands for to
+	// lastIncludedIndex; until a snapshot exists that is still 0.
 	rf.log = []LogEntry{{Term: 0}}
+	rf.lastIncludedIndex = 0
+	rf.lastIncludedTerm = 0
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.applyCh = applyCh
@@ -766,6 +972,13 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+
+	// 3D: hold the snapshot in memory so later persists re-save rather than
+	// erase it, and resume from the boundary - nothing below it exists any
+	// more, so applying from 0 would read trimmed entries.
+	rf.snapshot = persister.ReadSnapshot()
+	rf.commitIndex = rf.lastIncludedIndex
+	rf.lastApplied = rf.lastIncludedIndex
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
